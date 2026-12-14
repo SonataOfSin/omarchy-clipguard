@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.sonataofsin.clipguard",
+  "name": "ClipGuard",
+  "version": "0.1.0",
+  "author": "SonataOfSin",
+  "license": "MIT",
+  "description": "Offline Wayland clipboard secret-leak guard, live auto-scrub countdown, history purger, and ephemeral scratch vault.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "ClipGuard",
+    "description": "Clipboard secret auto-scrub countdown and ephemeral scratch vault",
+    "category": "Security",
+    "defaultSection": "right",
+    "allowMultiple": false
+  }
+}
