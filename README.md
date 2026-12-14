@@ -26,7 +26,7 @@ ClipGuard watches your Wayland clipboard locally without network calls, detects 
 - **`wl-clipboard`** (`wl-paste` and `wl-copy`)
 - *Optional:* `cliphist` (for `cliphist` history purging)
 - *Optional:* `omarchy-notification-send` or `notify-send` (`libnotify`) for danger-zone focus alerts
-- No `sudo` or `pkexec` is required.
+- Runs strictly under your unprivileged user session; no elevated privileges are required.
 
 ## Installation
 
@@ -40,9 +40,9 @@ If you fork or customize the plugin ID in `manifest.json`, update `moduleName` i
 
 ### Manual / Local Installation
 
+Place a local checkout of this repository at `~/.config/omarchy/plugins/io.github.sonataofsin.clipguard`, then rescan and enable:
+
 ```sh
-git clone https://github.com/SonataOfSin/omarchy-clipguard.git \
-  ~/.config/omarchy/plugins/io.github.sonataofsin.clipguard
 omarchy-shell shell rescanPlugins
 omarchy plugin enable io.github.sonataofsin.clipguard
 ```
