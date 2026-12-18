@@ -74,6 +74,7 @@ Item {
 
   function disarmLocal() {
     countdownTimer.stop()
+    wipeWatchdogTimer.stop()
     root.armed = false
     root.activeSelection = "clipboard"
     root.activeRuleId = ""
@@ -151,6 +152,7 @@ Item {
     }
     root.wipePending = true
     root.wipeError = ""
+    wipeWatchdogTimer.restart()
 
     var sent = root.sendDaemonCommand({
       cmd: "wipe",
@@ -161,6 +163,7 @@ Item {
       reason: "active"
     })
     if (!sent) {
+      wipeWatchdogTimer.stop()
       root.wipePending = false
       root.wipeError = "Clipboard helper is offline"
       root.showBanner("Clipboard scrub failed (helper offline) \u2014 retry Wipe Now")
@@ -367,6 +370,7 @@ Item {
       root.activeMaskedPreview = Model.sanitizeMaskedPreview(ev.maskedPreview)
       root.activeHash = hash
       root._activeCopyId = ""
+      wipeWatchdogTimer.stop()
       root.wipePending = false
       root.wipeError = ""
       root.activeDetectedAt = Number(ev.detectedAt) || Math.floor(Date.now() / 1000)
@@ -456,6 +460,7 @@ Item {
 
       var matchesArmed = root.armed && (!ev.hash || String(ev.hash) === root.activeHash)
       if (matchesArmed) {
+        wipeWatchdogTimer.stop()
         if (outcome.confirmedClear) {
           if (root._activeCopyId && root._activeCopyId === root._backstopCopyId) {
             root.clearBackstop()
@@ -591,6 +596,20 @@ Item {
   }
 
   Timer {
+    id: wipeWatchdogTimer
+    interval: 8000
+    repeat: false
+    running: false
+    onTriggered: {
+      if (!root.wipePending) return
+      root.wipePending = false
+      root.remainingSeconds = 0
+      root.wipeError = "Timed out waiting for scrub verification"
+      root.showBanner("Clipboard scrub timed out \u2014 click Retry Wipe")
+    }
+  }
+
+  Timer {
     id: bannerTimer
     interval: 3500
     repeat: false
@@ -623,6 +642,7 @@ Item {
     onExited: function(exitCode) {
       if (root._shuttingDown) return
       if (root.wipePending) {
+        wipeWatchdogTimer.stop()
         root.wipePending = false
         root.wipeError = "Clipboard helper exited before confirming scrub"
       }
@@ -661,6 +681,7 @@ Item {
   Component.onDestruction: {
     root._shuttingDown = true
     countdownTimer.stop()
+    wipeWatchdogTimer.stop()
     sensitiveBackstopTimer.stop()
     daemonRestartTimer.stop()
     if (daemonProcess.running) {

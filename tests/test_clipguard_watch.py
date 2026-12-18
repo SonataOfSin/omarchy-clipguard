@@ -605,6 +605,39 @@ sys.exit(1)
                 ev_paste_err = emitted.pop()
                 self.assertFalse(ev_paste_err["ok"])
                 self.assertIn("wl-paste exited 1", ev_paste_err["selections"]["clipboard"]["error"])
+
+                # Case 7: Stalled selection owner holds stdout pipe open without EOF -> must time out promptly
+                put_tool(
+                    "wl-paste",
+                    """
+import sys, time
+sys.stdout.buffer.write(b"partial-stalled-bytes")
+sys.stdout.buffer.flush()
+time.sleep(30)
+""",
+                )
+                fast_daemon = clipguard_watch.ClipGuardDaemon(io_timeout_sec=0.25)
+                fast_emitted: list[dict] = []
+                fast_daemon.emit = lambda payload: fast_emitted.append(payload)  # type: ignore[assignment]
+
+                import time as _time
+
+                t0 = _time.monotonic()
+                fast_daemon.handle_wipe(secret_hash, ["clipboard"], purge_history=False)
+                elapsed_wipe = _time.monotonic() - t0
+                ev_stalled_wipe = fast_emitted.pop()
+                self.assertLess(elapsed_wipe, 1.5, "Stalled selection pipe read must not block past timeout")
+                self.assertFalse(ev_stalled_wipe["ok"])
+                self.assertFalse(ev_stalled_wipe["allConfirmedClear"])
+                self.assertEqual(ev_stalled_wipe["selections"]["clipboard"]["error"], "wl-paste timed out")
+
+                t1 = _time.monotonic()
+                fast_daemon.handle_pin(secret_hash)
+                elapsed_pin = _time.monotonic() - t1
+                ev_stalled_pin = fast_emitted.pop()
+                self.assertLess(elapsed_pin, 1.5, "Stalled selection pipe read in handle_pin must time out")
+                self.assertEqual(ev_stalled_pin["event"], "pin_failed")
+                self.assertEqual(ev_stalled_pin["reason"], "Timed out reading clipboard")
             finally:
                 os.environ["PATH"] = old_path
                 if old_state is None:

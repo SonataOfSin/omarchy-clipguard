@@ -21,6 +21,7 @@ import math
 import os
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import socket
@@ -524,7 +525,8 @@ def resolve_hypr_socket2() -> str | None:
 
 
 class ClipGuardDaemon:
-    def __init__(self) -> None:
+    def __init__(self, io_timeout_sec: float = 2.0) -> None:
+        self._io_timeout_sec = io_timeout_sec
         self._emit_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._watch_lock = threading.Lock()
@@ -871,6 +873,104 @@ class ClipGuardDaemon:
 
         return removed
 
+    def _run_bounded_capture(
+        self,
+        cmd: list[str],
+        *,
+        max_stdout: int = MAX_PAYLOAD_BYTES,
+        max_stderr: int = 512,
+        timeout_sec: float | None = None,
+    ) -> tuple[int | None, bytes, bytes, bool]:
+        effective_timeout = self._io_timeout_sec if timeout_sec is None else timeout_sec
+        deadline = time.monotonic() + effective_timeout
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdout is not None and proc.stderr is not None
+
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        out_total = 0
+        err_total = 0
+        timed_out = False
+
+        sel = selectors.DefaultSelector()
+        try:
+            out_fd = proc.stdout.fileno()
+            err_fd = proc.stderr.fileno()
+            os.set_blocking(out_fd, False)
+            os.set_blocking(err_fd, False)
+            sel.register(out_fd, selectors.EVENT_READ, "stdout")
+            sel.register(err_fd, selectors.EVENT_READ, "stderr")
+
+            open_streams = {"stdout": proc.stdout, "stderr": proc.stderr}
+            while open_streams:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+
+                ready = sel.select(timeout=remaining)
+                if not ready:
+                    timed_out = True
+                    break
+
+                for key, _mask in ready:
+                    tag = key.data
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+
+                    if not chunk:
+                        sel.unregister(key.fd)
+                        stream = open_streams.pop(tag, None)
+                        if stream is not None:
+                            stream.close()
+                        continue
+
+                    if tag == "stdout":
+                        if out_total < max_stdout:
+                            take = chunk[: max_stdout - out_total]
+                            out_chunks.append(take)
+                            out_total += len(take)
+                    else:
+                        if err_total < max_stderr:
+                            take = chunk[: max_stderr - err_total]
+                            err_chunks.append(take)
+                            err_total += len(take)
+
+            if not timed_out:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+
+            if timed_out and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        finally:
+            sel.close()
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait()
+                except Exception:
+                    pass
+
+        return proc.returncode, b"".join(out_chunks), b"".join(err_chunks), timed_out
+
     def _inspect_selection(self, selection: str) -> dict[str, Any]:
         if selection not in VALID_SELECTIONS:
             return {
@@ -894,28 +994,11 @@ class ClipGuardDaemon:
         cmd.extend(["--type", "text", "--no-newline"])
 
         try:
-            proc = subprocess.Popen(
+            returncode, raw, err_raw, timed_out = self._run_bounded_capture(
                 cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                max_stdout=MAX_PAYLOAD_BYTES,
+                max_stderr=512,
             )
-            try:
-                assert proc.stdout is not None and proc.stderr is not None
-                raw = proc.stdout.read(MAX_PAYLOAD_BYTES)
-                proc.stdout.close()
-                err_raw = proc.stderr.read(512)
-                proc.stderr.close()
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                return {
-                    "ok": False,
-                    "state": "error",
-                    "data": b"",
-                    "error": "wl-paste timed out",
-                }
         except OSError as exc:
             return {
                 "ok": False,
@@ -924,7 +1007,15 @@ class ClipGuardDaemon:
                 "error": f"wl-paste failed: {exc}",
             }
 
-        if proc.returncode == 0:
+        if timed_out:
+            return {
+                "ok": False,
+                "state": "error",
+                "data": b"",
+                "error": "wl-paste timed out",
+            }
+
+        if returncode == 0:
             if not raw:
                 return {"ok": True, "state": "empty", "data": b"", "error": ""}
             return {"ok": True, "state": "text", "data": raw, "error": ""}
@@ -940,7 +1031,7 @@ class ClipGuardDaemon:
         ):
             return {"ok": True, "state": "non_text", "data": b"", "error": ""}
 
-        detail = f"wl-paste exited {proc.returncode}"
+        detail = f"wl-paste exited {returncode}"
         if err_text:
             detail += f": {err_text}"
         return {"ok": False, "state": "error", "data": b"", "error": detail}
@@ -1049,7 +1140,7 @@ class ClipGuardDaemon:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                timeout=2.0,
+                timeout=self._io_timeout_sec,
             )
         except subprocess.TimeoutExpired:
             return {
@@ -1185,27 +1276,20 @@ class ClipGuardDaemon:
             return
 
         try:
-            proc = subprocess.Popen(
+            returncode, raw, _err_raw, timed_out = self._run_bounded_capture(
                 [wl_paste, "--type", "text", "--no-newline"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                max_stdout=MAX_PAYLOAD_BYTES,
+                max_stderr=512,
             )
-            try:
-                assert proc.stdout is not None
-                raw = proc.stdout.read(MAX_PAYLOAD_BYTES)
-                proc.stdout.close()
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                self.emit({"event": "pin_failed", "reason": "Timed out reading clipboard"})
-                return
         except Exception:
             self.emit({"event": "pin_failed", "reason": "Failed to read clipboard"})
             return
 
-        if proc.returncode != 0 or not raw:
+        if timed_out:
+            self.emit({"event": "pin_failed", "reason": "Timed out reading clipboard"})
+            return
+
+        if returncode != 0 or not raw:
             self.emit({"event": "pin_failed", "reason": "Clipboard is empty"})
             return
 
