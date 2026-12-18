@@ -129,3 +129,118 @@ test("parseConfig and serializeConfig strip all secret/ephemeral fields", () => 
     "version"
   ]);
 });
+
+test("evaluateWipeResult separates selection scrub from history removal and fails closed", () => {
+  // 1. Selection clear fails even though history purged 2 entries -> must NOT report clipboard scrubbed
+  const failedWithHistory = Model.evaluateWipeResult(
+    {
+      reason: "active",
+      selectionRequested: true,
+      selections: {
+        clipboard: {
+          status: "error",
+          cleared: false,
+          confirmedClear: false,
+          preserved: false,
+          error: "wl-copy not found"
+        }
+      },
+      history: { cliphistRemoved: 1, omarchyRemoved: 1, totalRemoved: 2 }
+    },
+    "clipboard"
+  );
+  assert.equal(failedWithHistory.confirmedClear, false);
+  assert.equal(failedWithHistory.errorMessage, "wl-copy not found");
+  assert.equal(failedWithHistory.historyRemoved, 2);
+  assert.equal(
+    failedWithHistory.banner,
+    "Clipboard scrub failed (wl-copy not found) \u00B7 History removed: 2 entries"
+  );
+
+  // 2. History-only purge never claims active clipboard was scrubbed
+  const histOnly = Model.evaluateWipeResult(
+    {
+      reason: "history_only",
+      selectionRequested: false,
+      selections: {},
+      history: { cliphistRemoved: 1, omarchyRemoved: 0, totalRemoved: 1 }
+    },
+    ""
+  );
+  assert.equal(histOnly.selectionRequested, false);
+  assert.equal(histOnly.confirmedClear, false);
+  assert.equal(histOnly.banner, "History removed: 1 entry");
+
+  // 3. Confirmed clear with history removal reports both separately
+  const cleanSuccess = Model.evaluateWipeResult(
+    {
+      reason: "active",
+      selectionRequested: true,
+      selections: {
+        clipboard: {
+          status: "cleared",
+          cleared: true,
+          confirmedClear: true,
+          preserved: false,
+          error: ""
+        }
+      },
+      history: { cliphistRemoved: 0, omarchyRemoved: 1, totalRemoved: 1 }
+    },
+    "clipboard"
+  );
+  assert.equal(cleanSuccess.confirmedClear, true);
+  assert.equal(cleanSuccess.banner, "Cleared clipboard selection \u00B7 History removed: 1 entry");
+
+  // 4. Preserved replacement selection disarms cleanly without claiming a clear
+  const preservedActive = Model.evaluateWipeResult(
+    {
+      reason: "active",
+      selectionRequested: true,
+      selections: {
+        clipboard: {
+          status: "preserved",
+          cleared: false,
+          confirmedClear: true,
+          preserved: true,
+          error: ""
+        }
+      },
+      history: { totalRemoved: 0 }
+    },
+    "clipboard"
+  );
+  assert.equal(preservedActive.confirmedClear, true);
+  assert.equal(preservedActive.banner, "Preserved replacement selection");
+
+  // 5. Missing expected selection fails closed
+  const missingTarget = Model.evaluateWipeResult(
+    {
+      reason: "active",
+      selectionRequested: true,
+      selections: {},
+      history: { totalRemoved: 3 }
+    },
+    "clipboard"
+  );
+  assert.equal(missingTarget.confirmedClear, false);
+});
+
+test("wipeError and wipePending keep warning urgent and expose Retry Wipe action", () => {
+  assert.equal(Model.urgencyPhase(true, 25, 30, "watching", "wl-copy not found"), "red");
+  assert.equal(Model.formatPillText(true, 0, "watching", 0, false, "wl-copy not found", false), "\u26A0 Retry");
+  assert.equal(Model.formatPillText(true, 0, "watching", 0, false, "", true), "\uD83D\uDD11 \u2026");
+
+  const items = Model.buildNavItems({
+    armed: true,
+    watcherState: "watching",
+    activeRuleId: "github_token",
+    wipeError: "wl-copy not found",
+    scratchSlots: [],
+    ignoredRules: [],
+    timeoutSeconds: 30,
+    dangerZoneAlerts: true
+  });
+  assert.equal(items[0].id, "wipe_now");
+  assert.equal(items[0].label, "Retry Wipe");
+});

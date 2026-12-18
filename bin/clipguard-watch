@@ -35,6 +35,7 @@ MAX_PAYLOAD_BYTES = 262144
 ENTROPY_THRESHOLD = 3.8
 MIN_CONTEXTUAL_SECRET_LEN = 16
 MAX_SCRATCH_SLOTS = 3
+VALID_SELECTIONS = ("clipboard", "primary")
 
 KNOWN_MASK_PREFIXES = (
     "github_pat_",
@@ -534,6 +535,8 @@ class ClipGuardDaemon:
         self._paste_once_checked = False
         self._paste_once_supported = False
         self._last_status_key: tuple[str, bool, str] | None = None
+        self._backstop_lock = threading.Lock()
+        self._active_backstop: dict[str, str] | None = None
 
     def emit(self, payload: dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=False)
@@ -754,6 +757,9 @@ class ClipGuardDaemon:
             return True
         if hashlib.sha256(decoded_bytes.strip()).hexdigest() == target_hash:
             return True
+        decoded_text = decode_clipboard_bytes(decoded_bytes)
+        if sha256_hex(decoded_text) == target_hash or sha256_hex(decoded_text.strip()) == target_hash:
+            return True
         for match in scan_all_matches_bytes(decoded_bytes, include_raw=False):
             if match["hash"] == target_hash:
                 return True
@@ -865,29 +871,310 @@ class ClipGuardDaemon:
 
         return removed
 
-    def handle_wipe(self, target_hash: str, clear_active: bool) -> None:
-        if clear_active:
-            wl_copy = shutil.which("wl-copy")
-            if wl_copy:
-                for clear_cmd in ([wl_copy, "--clear"], [wl_copy, "--primary", "--clear"]):
-                    try:
-                        subprocess.run(
-                            clear_cmd,
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=2.0,
-                        )
-                    except Exception:
-                        pass
+    def _inspect_selection(self, selection: str) -> dict[str, Any]:
+        if selection not in VALID_SELECTIONS:
+            return {
+                "ok": False,
+                "state": "error",
+                "data": b"",
+                "error": f"Unsupported selection: {selection}",
+            }
+        wl_paste = shutil.which("wl-paste")
+        if not wl_paste:
+            return {
+                "ok": False,
+                "state": "error",
+                "data": b"",
+                "error": "wl-paste not found",
+            }
 
-        purged = self._purge_cliphist(target_hash) + self._purge_omarchy_history(target_hash)
+        cmd = [wl_paste]
+        if selection == "primary":
+            cmd.append("--primary")
+        cmd.extend(["--type", "text", "--no-newline"])
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                assert proc.stdout is not None and proc.stderr is not None
+                raw = proc.stdout.read(MAX_PAYLOAD_BYTES)
+                proc.stdout.close()
+                err_raw = proc.stderr.read(512)
+                proc.stderr.close()
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                return {
+                    "ok": False,
+                    "state": "error",
+                    "data": b"",
+                    "error": "wl-paste timed out",
+                }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "state": "error",
+                "data": b"",
+                "error": f"wl-paste failed: {exc}",
+            }
+
+        if proc.returncode == 0:
+            if not raw:
+                return {"ok": True, "state": "empty", "data": b"", "error": ""}
+            return {"ok": True, "state": "text", "data": raw, "error": ""}
+
+        err_text = err_raw.decode("utf-8", errors="replace").strip()
+        lower_err = err_text.lower()
+        if "nothing is copied" in lower_err:
+            return {"ok": True, "state": "empty", "data": b"", "error": ""}
+        if (
+            "not available as requested type" in lower_err
+            or "no suitable type" in lower_err
+            or ("requested type" in lower_err and "--list-types" in lower_err)
+        ):
+            return {"ok": True, "state": "non_text", "data": b"", "error": ""}
+
+        detail = f"wl-paste exited {proc.returncode}"
+        if err_text:
+            detail += f": {err_text}"
+        return {"ok": False, "state": "error", "data": b"", "error": detail}
+
+    def _scrub_single_selection(
+        self,
+        selection: str,
+        target_hash: str,
+        copy_id: str = "",
+    ) -> dict[str, Any]:
+        if selection not in VALID_SELECTIONS:
+            return {
+                "status": "error",
+                "cleared": False,
+                "confirmedClear": False,
+                "preserved": False,
+                "error": f"Unsupported selection: {selection}",
+            }
+        if not target_hash:
+            return {
+                "status": "error",
+                "cleared": False,
+                "confirmedClear": False,
+                "preserved": False,
+                "error": "Refusing unbound wipe without target hash",
+            }
+
+        expected_payload_sha = ""
+        if copy_id:
+            with self._backstop_lock:
+                active_bs = dict(self._active_backstop) if self._active_backstop else None
+            if (
+                active_bs is None
+                or active_bs.get("copyId") != copy_id
+                or active_bs.get("hash") != target_hash
+                or active_bs.get("selection", "clipboard") != selection
+            ):
+                return {
+                    "status": "preserved",
+                    "cleared": False,
+                    "confirmedClear": True,
+                    "preserved": True,
+                    "error": "",
+                }
+            expected_payload_sha = active_bs.get("payloadSha256", target_hash)
+
+        pre = self._inspect_selection(selection)
+        if not pre["ok"]:
+            return {
+                "status": "error",
+                "cleared": False,
+                "confirmedClear": False,
+                "preserved": False,
+                "error": str(pre["error"]),
+            }
+        if pre["state"] == "empty":
+            return {
+                "status": "already_empty",
+                "cleared": False,
+                "confirmedClear": True,
+                "preserved": False,
+                "error": "",
+            }
+        if pre["state"] == "non_text":
+            return {
+                "status": "preserved",
+                "cleared": False,
+                "confirmedClear": True,
+                "preserved": True,
+                "error": "",
+            }
+
+        raw_before: bytes = pre["data"]
+        if copy_id:
+            trimmed = raw_before.rstrip(b"\r\n")
+            matches = (
+                hashlib.sha256(raw_before).hexdigest() == expected_payload_sha
+                or hashlib.sha256(trimmed).hexdigest() == expected_payload_sha
+            )
+        else:
+            matches = self._entry_matches_hash(raw_before, target_hash)
+
+        if not matches:
+            return {
+                "status": "preserved",
+                "cleared": False,
+                "confirmedClear": True,
+                "preserved": True,
+                "error": "",
+            }
+
+        wl_copy = shutil.which("wl-copy")
+        if not wl_copy:
+            return {
+                "status": "error",
+                "cleared": False,
+                "confirmedClear": False,
+                "preserved": False,
+                "error": "wl-copy not found",
+            }
+
+        clear_cmd = [wl_copy, "--primary", "--clear"] if selection == "primary" else [wl_copy, "--clear"]
+        try:
+            res = subprocess.run(
+                clear_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=2.0,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "error",
+                "cleared": False,
+                "confirmedClear": False,
+                "preserved": False,
+                "error": "wl-copy timed out",
+            }
+        except OSError as exc:
+            return {
+                "status": "error",
+                "cleared": False,
+                "confirmedClear": False,
+                "preserved": False,
+                "error": f"wl-copy failed: {exc}",
+            }
+
+        if res.returncode != 0:
+            err_txt = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+            detail = f"wl-copy exited {res.returncode}"
+            if err_txt:
+                detail += f": {err_txt}"
+            return {
+                "status": "error",
+                "cleared": False,
+                "confirmedClear": False,
+                "preserved": False,
+                "error": detail,
+            }
+
+        post = self._inspect_selection(selection)
+        if not post["ok"]:
+            return {
+                "status": "error",
+                "cleared": False,
+                "confirmedClear": False,
+                "preserved": False,
+                "error": f"Post-clear check failed: {post['error']}",
+            }
+        if post["state"] == "text":
+            post_raw: bytes = post["data"]
+            still_present = (
+                (
+                    hashlib.sha256(post_raw).hexdigest() == expected_payload_sha
+                    or hashlib.sha256(post_raw.rstrip(b"\r\n")).hexdigest() == expected_payload_sha
+                )
+                if copy_id
+                else self._entry_matches_hash(post_raw, target_hash)
+            )
+            if still_present:
+                return {
+                    "status": "error",
+                    "cleared": False,
+                    "confirmedClear": False,
+                    "preserved": False,
+                    "error": "Selection still contains secret after clear",
+                }
+
+        if copy_id:
+            with self._backstop_lock:
+                if self._active_backstop and self._active_backstop.get("copyId") == copy_id:
+                    self._active_backstop = None
+
+        return {
+            "status": "cleared",
+            "cleared": True,
+            "confirmedClear": True,
+            "preserved": False,
+            "error": "",
+        }
+
+    def handle_wipe(
+        self,
+        target_hash: str,
+        requested_selections: list[str] | None = None,
+        *,
+        purge_history: bool = True,
+        copy_id: str = "",
+        reason: str = "active",
+    ) -> None:
+        selections_to_check: list[str] = []
+        if requested_selections is not None:
+            for item in requested_selections:
+                name = str(item or "").strip().lower()
+                if name and name not in selections_to_check:
+                    selections_to_check.append(name)
+
+        selection_results: dict[str, dict[str, Any]] = {}
+        for sel in selections_to_check:
+            selection_results[sel] = self._scrub_single_selection(
+                sel,
+                target_hash=target_hash,
+                copy_id=copy_id,
+            )
+
+        cliphist_removed = self._purge_cliphist(target_hash) if (purge_history and target_hash) else 0
+        omarchy_removed = self._purge_omarchy_history(target_hash) if (purge_history and target_hash) else 0
+        history_report = {
+            "cliphistRemoved": cliphist_removed,
+            "omarchyRemoved": omarchy_removed,
+            "totalRemoved": cliphist_removed + omarchy_removed,
+        }
+
+        selection_requested = len(selections_to_check) > 0
+        all_confirmed = (
+            all(r["confirmedClear"] for r in selection_results.values())
+            if selection_requested
+            else False
+        )
+        any_cleared = any(r["cleared"] for r in selection_results.values())
+        overall_ok = all_confirmed if selection_requested else True
+
         self.emit(
             {
-                "event": "wiped",
+                "event": "wipe_result",
                 "hash": target_hash,
-                "clearActive": bool(clear_active),
-                "purgedCount": purged,
+                "copyId": copy_id,
+                "reason": reason,
+                "selectionRequested": selection_requested,
+                "ok": overall_ok,
+                "allConfirmedClear": all_confirmed,
+                "anyCleared": any_cleared,
+                "selections": selection_results,
+                "history": history_report,
             }
         )
 
@@ -965,7 +1252,7 @@ class ClipGuardDaemon:
 
         wl_copy = shutil.which("wl-copy")
         if not wl_copy:
-            self.emit_status("missing_wl_paste", False, "wl-copy not found — install wl-clipboard")
+            self.emit({"event": "pin_failed", "reason": "wl-copy is not installed"})
             return
 
         paste_once = self._supports_paste_once(wl_copy)
@@ -986,14 +1273,38 @@ class ClipGuardDaemon:
             proc.stdin.flush()
             proc.stdin.close()
             try:
-                proc.wait(timeout=0.25)
+                rc = proc.wait(timeout=0.25)
+                if rc != 0:
+                    self.emit({"event": "pin_failed", "reason": f"wl-copy exited with status {rc}"})
+                    return
             except subprocess.TimeoutExpired:
                 threading.Thread(target=proc.wait, daemon=True).start()
         except Exception:
             self.emit({"event": "pin_failed", "reason": "Failed to invoke wl-copy"})
             return
 
-        self.emit({"event": "slot_copied", "hash": target_hash, "pasteOnce": paste_once})
+        copy_id = secrets.token_hex(8)
+        payload_sha256 = hashlib.sha256(secret_bytes).hexdigest()
+        with self._backstop_lock:
+            if not paste_once:
+                self._active_backstop = {
+                    "copyId": copy_id,
+                    "hash": target_hash,
+                    "payloadSha256": payload_sha256,
+                    "selection": "clipboard",
+                }
+            else:
+                self._active_backstop = None
+
+        self.emit(
+            {
+                "event": "slot_copied",
+                "hash": target_hash,
+                "copyId": copy_id,
+                "selection": "clipboard",
+                "pasteOnce": paste_once,
+            }
+        )
 
     def run_command_loop(self) -> None:
         for raw_line in sys.stdin:
@@ -1011,9 +1322,25 @@ class ClipGuardDaemon:
 
             cmd = str(cmd_obj.get("cmd", "")).strip()
             if cmd == "wipe":
+                raw_selections = cmd_obj.get("selections")
+                if isinstance(raw_selections, list):
+                    req_selections = [str(s) for s in raw_selections]
+                elif cmd_obj.get("clearActive", True) is False:
+                    req_selections = []
+                else:
+                    req_selections = ["clipboard"]
+
+                if "purgeHistory" in cmd_obj:
+                    purge_hist = cmd_obj.get("purgeHistory") is not False
+                else:
+                    purge_hist = True
+
                 self.handle_wipe(
                     str(cmd_obj.get("hash", "")).strip(),
-                    cmd_obj.get("clearActive", True) is not False,
+                    req_selections,
+                    purge_history=purge_hist,
+                    copy_id=str(cmd_obj.get("copyId", "")).strip(),
+                    reason=str(cmd_obj.get("reason", "active")).strip() or "active",
                 )
             elif cmd == "pin":
                 self.handle_pin(str(cmd_obj.get("hash", "")).strip())
@@ -1042,25 +1369,30 @@ def run_scan_mode() -> int:
     return 0
 
 
-def run_watch_hook_mode() -> int:
+def run_watch_hook_mode(selection: str = "clipboard") -> int:
     now = int(time.time())
+    sel = selection if selection in VALID_SELECTIONS else "clipboard"
     state = os.environ.get("CLIPBOARD_STATE", "").strip().lower()
     if state in ("clear", "nil"):
-        sys.stdout.write(json.dumps({"event": "clipboard_cleared", "detectedAt": now}) + "\n")
+        sys.stdout.write(
+            json.dumps({"event": "clipboard_cleared", "selection": sel, "detectedAt": now}) + "\n"
+        )
         sys.stdout.flush()
         return 0
     if state == "sensitive":
-        sys.stdout.write(json.dumps({"event": "clipboard_sensitive", "detectedAt": now}) + "\n")
+        sys.stdout.write(
+            json.dumps({"event": "clipboard_sensitive", "selection": sel, "detectedAt": now}) + "\n"
+        )
         sys.stdout.flush()
         return 0
 
     raw = sys.stdin.buffer.read(MAX_PAYLOAD_BYTES)
     match = scan_bytes(raw)
     if match:
-        payload = {"event": "secret_detected"}
+        payload = {"event": "secret_detected", "selection": sel}
         payload.update(match)
     else:
-        payload = {"event": "clipboard_clean", "detectedAt": now}
+        payload = {"event": "clipboard_clean", "selection": sel, "detectedAt": now}
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
     return 0

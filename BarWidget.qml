@@ -14,11 +14,14 @@ BarWidget {
   readonly property string watcherState: service ? service.watcherState : "starting"
   readonly property string watcherMessage: service ? service.watcherMessage : "Starting ClipGuard service\u2026"
   readonly property bool armed: service ? service.armed === true : false
+  readonly property string activeSelection: service ? service.activeSelection : "clipboard"
   readonly property string activeRuleId: service ? service.activeRuleId : ""
   readonly property string activeLabel: service ? service.activeLabel : ""
   readonly property string activeMaskedPreview: service ? service.activeMaskedPreview : ""
   readonly property int remainingSeconds: service ? service.remainingSeconds : 0
   readonly property int activeTotalSeconds: service ? service.activeTotalSeconds : Model.DEFAULT_TIMEOUT_SECONDS
+  readonly property bool wipePending: service ? service.wipePending === true : false
+  readonly property string wipeError: service ? service.wipeError : ""
   readonly property int timeoutSeconds: service ? service.timeoutSeconds : Model.DEFAULT_TIMEOUT_SECONDS
   readonly property bool dangerZoneAlerts: service ? service.dangerZoneAlerts : true
   readonly property var ignoredRules: service ? service.ignoredRules : []
@@ -35,10 +38,16 @@ BarWidget {
   readonly property color redColor: urgentColor
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
 
-  readonly property string phase: Model.urgencyPhase(root.armed, root.remainingSeconds, root.activeTotalSeconds, root.watcherState)
-  readonly property string pillText: Model.formatPillText(root.armed, root.remainingSeconds, root.watcherState, root.scratchSlots.length, root.vertical)
+  readonly property string phase: Model.urgencyPhase(root.armed, root.remainingSeconds, root.activeTotalSeconds, root.watcherState, root.wipeError)
+  readonly property string pillText: Model.formatPillText(root.armed, root.remainingSeconds, root.watcherState, root.scratchSlots.length, root.vertical, root.wipeError, root.wipePending)
   readonly property string tooltipSummary: {
     if (root.armed) {
+      if (root.wipeError !== "") {
+        return root.activeLabel + " (scrub failed) \u00B7 Left-click: details \u00B7 Right-click: retry wipe"
+      }
+      if (root.wipePending) {
+        return root.activeLabel + " (scrubbing\u2026)"
+      }
       return root.activeLabel + " (" + Model.formatCountdown(root.remainingSeconds) + ") \u00B7 Left-click: panel \u00B7 Right-click: wipe now"
     }
     if (Model.isErrorWatcherState(root.watcherState)) {
@@ -54,6 +63,8 @@ BarWidget {
     armed: root.armed,
     watcherState: root.watcherState,
     activeRuleId: root.activeRuleId,
+    wipePending: root.wipePending,
+    wipeError: root.wipeError,
     scratchSlots: root.scratchSlots,
     ignoredRules: root.ignoredRules,
     timeoutSeconds: root.timeoutSeconds,
@@ -356,12 +367,18 @@ BarWidget {
               Text {
                 width: parent.width
                 text: root.armed
-                  ? "Secret detected \u2014 auto-scrub armed"
+                  ? (root.wipeError !== ""
+                    ? "Clipboard scrub failed \u2014 secret still in " + root.activeSelection
+                    : (root.wipePending
+                      ? "Verifying clipboard scrub\u2026"
+                      : "Secret detected \u2014 auto-scrub armed"))
                   : (Model.isErrorWatcherState(root.watcherState)
                     ? root.watcherMessage
                     : "Watching Wayland clipboard offline")
                 textFormat: Text.PlainText
-                color: Model.isErrorWatcherState(root.watcherState) ? root.amberColor : root.dimFg
+                color: (root.armed && root.wipeError !== "")
+                  ? root.redColor
+                  : (Model.isErrorWatcherState(root.watcherState) ? root.amberColor : root.dimFg)
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.WordWrap
@@ -387,7 +404,9 @@ BarWidget {
                 id: badgeText
                 anchors.centerIn: parent
                 text: root.armed
-                  ? Model.formatCountdown(root.remainingSeconds)
+                  ? (root.wipeError !== ""
+                    ? "RETRY"
+                    : (root.wipePending ? "SCRUB" : Model.formatCountdown(root.remainingSeconds)))
                   : (Model.isErrorWatcherState(root.watcherState) ? "OFFLINE" : "IDLE")
                 textFormat: Text.PlainText
                 color: {
@@ -510,9 +529,13 @@ BarWidget {
                   Text {
                     id: timerHintText
                     anchors.right: parent.right
-                    text: "Scrubbing in " + Model.formatCountdown(root.remainingSeconds)
+                    text: root.wipeError !== ""
+                      ? "Scrub failed"
+                      : (root.wipePending
+                        ? "Verifying clear\u2026"
+                        : "Scrubbing in " + Model.formatCountdown(root.remainingSeconds))
                     textFormat: Text.PlainText
-                    color: root.dimFg
+                    color: root.wipeError !== "" ? root.redColor : root.dimFg
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                   }
@@ -527,6 +550,17 @@ BarWidget {
                   font.pixelSize: Style.font.subtitle
                   font.bold: true
                   elide: Text.ElideRight
+                }
+
+                Text {
+                  visible: root.wipeError !== ""
+                  width: parent.width
+                  text: root.wipeError + " \u2014 click Retry Wipe once resolved"
+                  textFormat: Text.PlainText
+                  color: root.redColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
                 }
               }
             }

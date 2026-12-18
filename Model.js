@@ -160,8 +160,14 @@ function isErrorWatcherState(watcherState) {
   return watcherState === "missing_wl_paste" || watcherState === "no_wayland" || watcherState === "error";
 }
 
-function formatPillText(armed, remainingSeconds, watcherState, scratchCount, vertical) {
+function formatPillText(armed, remainingSeconds, watcherState, scratchCount, vertical, wipeError, wipePending) {
   if (armed === true) {
+    if (wipeError) {
+      return vertical ? "\u26A0\n!" : "\u26A0 Retry";
+    }
+    if (wipePending === true) {
+      return vertical ? "\uD83D\uDD11\n\u2026" : "\uD83D\uDD11 \u2026";
+    }
     var cd = formatCountdown(remainingSeconds);
     return vertical ? ("\uD83D\uDD11\n" + cd) : ("\uD83D\uDD11 " + cd);
   }
@@ -175,10 +181,11 @@ function formatPillText(armed, remainingSeconds, watcherState, scratchCount, ver
   return "\uD83D\uDD11";
 }
 
-function urgencyPhase(armed, remainingSeconds, totalSeconds, watcherState) {
+function urgencyPhase(armed, remainingSeconds, totalSeconds, watcherState, wipeError) {
   if (armed !== true) {
     return isErrorWatcherState(watcherState) ? "error" : "idle";
   }
+  if (wipeError) return "red";
   var rem = Number(remainingSeconds);
   if (!isFinite(rem)) rem = 0;
   var total = Number(totalSeconds);
@@ -223,11 +230,15 @@ function buildNavItems(state) {
   }
 
   if (s.armed === true) {
+    var hasWipeError = Boolean(s.wipeError);
+    var isWipePending = s.wipePending === true;
     items.push({
       id: "wipe_now",
       kind: "action",
-      label: "Wipe Now",
-      detail: "Clear active clipboard & purge history",
+      label: hasWipeError ? "Retry Wipe" : (isWipePending ? "Scrubbing\u2026" : "Wipe Now"),
+      detail: hasWipeError
+        ? "Selection still holds secret \u2014 retry scrub"
+        : "Clear active clipboard & purge history",
       hash: "",
       ruleId: ""
     });
@@ -323,6 +334,109 @@ function moveNavIndex(currentIndex, delta, count) {
   if (!isFinite(cur)) cur = 0;
   var d = parseInt(delta, 10) || 0;
   return ((cur + d) % n + n) % n;
+}
+
+function evaluateWipeResult(ev, expectedSelection) {
+  var obj = (ev && typeof ev === "object") ? ev : {};
+  var reason = String(obj.reason || "active");
+  var selections = (obj.selections && typeof obj.selections === "object" && !Array.isArray(obj.selections))
+    ? obj.selections
+    : {};
+  var selectionNames = Object.keys(selections);
+  var selectionRequested = obj.selectionRequested === true || selectionNames.length > 0;
+
+  var historyObj = (obj.history && typeof obj.history === "object") ? obj.history : {};
+  var cliphistRemoved = Math.max(0, parseInt(historyObj.cliphistRemoved, 10) || 0);
+  var omarchyRemoved = Math.max(0, parseInt(historyObj.omarchyRemoved, 10) || 0);
+  var totalHistoryRemoved = Math.max(
+    0,
+    historyObj.totalRemoved !== undefined
+      ? (parseInt(historyObj.totalRemoved, 10) || 0)
+      : (cliphistRemoved + omarchyRemoved)
+  );
+
+  var cleared = [];
+  var preserved = [];
+  var alreadyEmpty = [];
+  var failed = [];
+
+  for (var i = 0; i < selectionNames.length; i++) {
+    var selName = selectionNames[i];
+    var entry = selections[selName];
+    if (!entry || typeof entry !== "object") {
+      failed.push({ selection: selName, error: "Invalid helper response" });
+      continue;
+    }
+    if (entry.confirmedClear === true) {
+      if (entry.status === "cleared" || entry.cleared === true) {
+        cleared.push(selName);
+      } else if (entry.status === "preserved" || entry.preserved === true) {
+        preserved.push(selName);
+      } else {
+        alreadyEmpty.push(selName);
+      }
+    } else {
+      var errText = String(entry.error || "clear failed")
+        .replace(/[\x00-\x1f\x7f]/g, " ")
+        .trim()
+        .slice(0, 96);
+      failed.push({ selection: selName, error: errText || "clear failed" });
+    }
+  }
+
+  var targetSel = expectedSelection ? String(expectedSelection) : "";
+  if (reason !== "history_only" && targetSel && !selections[targetSel]) {
+    selectionRequested = true;
+    failed.push({ selection: targetSel, error: "Missing confirmation for " + targetSel });
+  }
+
+  var confirmedClear = selectionRequested && failed.length === 0;
+  var errorMessage = failed.length > 0 ? failed[0].error : "";
+
+  var selectionSummary = "";
+  if (selectionRequested) {
+    if (failed.length > 0) {
+      selectionSummary = "Clipboard scrub failed (" + errorMessage + ")";
+    } else if (cleared.length > 0) {
+      if (cleared.length === 1 && cleared[0] === "clipboard") {
+        selectionSummary = "Cleared clipboard selection";
+      } else {
+        selectionSummary = "Cleared " + cleared.join(", ") + " selection" + (cleared.length === 1 ? "" : "s");
+      }
+    } else if (preserved.length > 0) {
+      selectionSummary = reason === "backstop" ? "" : "Preserved replacement selection";
+    } else if (alreadyEmpty.length > 0) {
+      selectionSummary = reason === "backstop" ? "" : "Clipboard selection already clear";
+    }
+  }
+
+  var historySummary = totalHistoryRemoved > 0
+    ? ("History removed: " + totalHistoryRemoved + " " + (totalHistoryRemoved === 1 ? "entry" : "entries"))
+    : "";
+
+  var banner = "";
+  if (selectionSummary && historySummary) {
+    banner = selectionSummary + " \u00B7 " + historySummary;
+  } else {
+    banner = selectionSummary || historySummary;
+  }
+
+  return {
+    reason: reason,
+    selectionRequested: selectionRequested,
+    confirmedClear: confirmedClear,
+    clearedSelections: cleared,
+    preservedSelections: preserved,
+    alreadyEmptySelections: alreadyEmpty,
+    failedSelections: failed,
+    errorMessage: errorMessage,
+    historyRemoved: totalHistoryRemoved,
+    cliphistRemoved: cliphistRemoved,
+    omarchyRemoved: omarchyRemoved,
+    selectionSummary: selectionSummary,
+    historySummary: historySummary,
+    banner: banner
+  };
 }
 
 function defaultConfig() {
@@ -422,6 +536,7 @@ if (typeof module !== "undefined" && module.exports) {
     isDangerZoneWindow: isDangerZoneWindow,
     buildNavItems: buildNavItems,
     moveNavIndex: moveNavIndex,
+    evaluateWipeResult: evaluateWipeResult,
     defaultConfig: defaultConfig,
     parseConfig: parseConfig,
     serializeConfig: serializeConfig

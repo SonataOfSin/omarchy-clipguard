@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WATCH_PATH = os.path.join(REPO_ROOT, "bin", "clipguard-watch")
@@ -281,9 +282,12 @@ args = sys.argv[1:]
 if "--help" in args:
     print("Usage: wl-copy [--sensitive] [--paste-once] [--clear]")
     sys.exit(0)
-stdin_data = sys.stdin.read()
+stdin_data = "" if "--clear" in args else sys.stdin.read()
 with open({log_file!r}, "a", encoding="utf-8") as log:
     log.write(json.dumps({{"tool": "wl-copy", "argv": args, "stdin": stdin_data}}) + "\\n")
+if "--primary" not in args:
+    with open({clip_file!r}, "w", encoding="utf-8") as fh:
+        fh.write("" if "--clear" in args else stdin_data)
 """,
             )
 
@@ -392,10 +396,25 @@ elif sub == "delete":
                 self.assertTrue(copy_ev["pasteOnce"])
 
                 # 3. Wipe active clipboard and purge history
-                proc.stdin.write(json.dumps({"cmd": "wipe", "hash": secret_hash, "clearActive": True}) + "\n")
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "cmd": "wipe",
+                            "hash": secret_hash,
+                            "selections": ["clipboard"],
+                            "purgeHistory": True,
+                        }
+                    )
+                    + "\n"
+                )
                 proc.stdin.flush()
-                wipe_ev = read_until(lambda e: e.get("event") == "wiped")
-                self.assertGreaterEqual(wipe_ev["purgedCount"], 2)
+                wipe_ev = read_until(lambda e: e.get("event") == "wipe_result")
+                self.assertTrue(wipe_ev["ok"])
+                self.assertTrue(wipe_ev["allConfirmedClear"])
+                self.assertEqual(wipe_ev["selections"]["clipboard"]["status"], "cleared")
+                self.assertTrue(wipe_ev["selections"]["clipboard"]["confirmedClear"])
+                self.assertNotIn("primary", wipe_ev["selections"])
+                self.assertGreaterEqual(wipe_ev["history"]["totalRemoved"], 2)
 
                 # Verify omarchy clipboard-history.json purged the secret entry
                 with open(omarchy_hist_file, "r", encoding="utf-8") as fh:
@@ -417,7 +436,8 @@ elif sub == "delete":
                 self.assertEqual(len(copy_calls), 1)
                 self.assertEqual(copy_calls[0]["stdin"], secret)
                 clear_calls = [c for c in calls if c["tool"] == "wl-copy" and "--clear" in c["argv"]]
-                self.assertGreaterEqual(len(clear_calls), 1)
+                self.assertEqual(len(clear_calls), 1)
+                self.assertNotIn("--primary", clear_calls[0]["argv"])
 
                 # 4. Quit cleans up vault files
                 proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
@@ -458,6 +478,284 @@ elif sub == "delete":
             self.assertEqual(len(os.listdir(os.path.join(runtime_dir, "clipguard"))), 3)
             vault.clear()
             self.assertEqual(os.listdir(os.path.join(runtime_dir, "clipguard")), [])
+
+    def test_wipe_reports_failure_when_helpers_missing_or_exit_nonzero(self) -> None:
+        secret = "ghp_" + "11223344556677889900aabbccddeeff1234"
+        secret_hash = clipguard_watch.sha256_hex(secret)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = os.path.join(tmp, "bin")
+            state_home = os.path.join(tmp, "state")
+            clip_file = os.path.join(tmp, "clip.txt")
+            os.makedirs(fake_bin, mode=0o755)
+            os.makedirs(os.path.join(state_home, "omarchy"), mode=0o700)
+
+            with open(clip_file, "w", encoding="utf-8") as fh:
+                fh.write(secret)
+
+            hist_path = os.path.join(state_home, "omarchy", "clipboard-history.json")
+            with open(hist_path, "w", encoding="utf-8") as fh:
+                json.dump([{"type": "text", "text": secret}], fh)
+
+            def put_tool(name: str, code: str) -> str:
+                p = os.path.join(fake_bin, name)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(f"#!{sys.executable}\n" + code)
+                os.chmod(p, 0o755)
+                return p
+
+            old_path = os.environ.get("PATH", "")
+            old_state = os.environ.get("XDG_STATE_HOME")
+            try:
+                os.environ["PATH"] = fake_bin
+                os.environ["XDG_STATE_HOME"] = state_home
+
+                daemon = clipguard_watch.ClipGuardDaemon()
+                emitted: list[dict] = []
+                daemon.emit = lambda payload: emitted.append(payload)  # type: ignore[assignment]
+
+                # Case 1: wl-paste itself is missing
+                daemon.handle_wipe(secret_hash, ["clipboard"], purge_history=False)
+                ev_no_paste = emitted.pop()
+                self.assertFalse(ev_no_paste["ok"])
+                self.assertFalse(ev_no_paste["allConfirmedClear"])
+                self.assertEqual(ev_no_paste["selections"]["clipboard"]["error"], "wl-paste not found")
+                self.assertFalse(ev_no_paste["selections"]["clipboard"]["confirmedClear"])
+
+                # Install fake wl-paste reading clip_file, but leave wl-copy missing
+                put_tool(
+                    "wl-paste",
+                    f"""
+import sys
+with open({clip_file!r}, "rb") as fh:
+    data = fh.read()
+if not data:
+    sys.stderr.write("Nothing is copied\\n")
+    sys.exit(1)
+sys.stdout.buffer.write(data)
+""",
+                )
+
+                # Case 2: wl-copy missing while history removal succeeds -> must STILL fail selection scrub
+                daemon.handle_wipe(secret_hash, ["clipboard"], purge_history=True)
+                ev_no_copy = emitted.pop()
+                self.assertFalse(ev_no_copy["ok"])
+                self.assertFalse(ev_no_copy["allConfirmedClear"])
+                self.assertEqual(ev_no_copy["selections"]["clipboard"]["error"], "wl-copy not found")
+                self.assertFalse(ev_no_copy["selections"]["clipboard"]["confirmedClear"])
+                self.assertEqual(ev_no_copy["history"]["omarchyRemoved"], 1)
+                self.assertEqual(ev_no_copy["history"]["totalRemoved"], 1)
+
+                # Case 3: wl-copy present but exits nonzero (exit 2)
+                put_tool(
+                    "wl-copy",
+                    """
+import sys
+sys.stderr.write("compositor refused clear\\n")
+sys.exit(2)
+""",
+                )
+                daemon.handle_wipe(secret_hash, ["clipboard"], purge_history=False)
+                ev_nonzero_copy = emitted.pop()
+                self.assertFalse(ev_nonzero_copy["ok"])
+                self.assertFalse(ev_nonzero_copy["allConfirmedClear"])
+                self.assertIn("wl-copy exited 2", ev_nonzero_copy["selections"]["clipboard"]["error"])
+
+                # Case 4: wl-copy exits 0 silently without actually clearing the selection
+                put_tool("wl-copy", "import sys\nsys.exit(0)\n")
+                daemon.handle_wipe(secret_hash, ["clipboard"], purge_history=False)
+                ev_silent_fail = emitted.pop()
+                self.assertFalse(ev_silent_fail["ok"])
+                self.assertFalse(ev_silent_fail["allConfirmedClear"])
+                self.assertEqual(
+                    ev_silent_fail["selections"]["clipboard"]["error"],
+                    "Selection still contains secret after clear",
+                )
+
+                # Case 5: wl-copy times out (TimeoutExpired)
+                put_tool(
+                    "wl-paste",
+                    f"""
+import sys
+with open({clip_file!r}, "rb") as fh:
+    sys.stdout.buffer.write(fh.read())
+""",
+                )
+                with mock.patch.object(
+                    clipguard_watch.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(cmd=["wl-copy", "--clear"], timeout=2.0),
+                ):
+                    daemon.handle_wipe(secret_hash, ["clipboard"], purge_history=False)
+                ev_timeout = emitted.pop()
+                self.assertFalse(ev_timeout["ok"])
+                self.assertFalse(ev_timeout["allConfirmedClear"])
+                self.assertEqual(ev_timeout["selections"]["clipboard"]["error"], "wl-copy timed out")
+
+                # Case 6: wl-paste exits nonzero with compositor failure
+                put_tool(
+                    "wl-paste",
+                    """
+import sys
+sys.stderr.write("Failed to connect to a Wayland server\\n")
+sys.exit(1)
+""",
+                )
+                daemon.handle_wipe(secret_hash, ["clipboard"], purge_history=False)
+                ev_paste_err = emitted.pop()
+                self.assertFalse(ev_paste_err["ok"])
+                self.assertIn("wl-paste exited 1", ev_paste_err["selections"]["clipboard"]["error"])
+            finally:
+                os.environ["PATH"] = old_path
+                if old_state is None:
+                    os.environ.pop("XDG_STATE_HOME", None)
+                else:
+                    os.environ["XDG_STATE_HOME"] = old_state
+
+    def test_delayed_wipe_preserves_replacement_and_binds_backstop_copy(self) -> None:
+        secret = "ghp_" + "abcdef0123456789abcdef0123456789abcd"
+        secret_hash = clipguard_watch.sha256_hex(secret)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = os.path.join(tmp, "bin")
+            runtime_dir = os.path.join(tmp, "runtime")
+            clip_file = os.path.join(tmp, "clip.txt")
+            primary_file = os.path.join(tmp, "primary.txt")
+            clear_log = os.path.join(tmp, "clears.jsonl")
+            os.makedirs(fake_bin, mode=0o755)
+            os.makedirs(runtime_dir, mode=0o700)
+
+            with open(clip_file, "w", encoding="utf-8") as fh:
+                fh.write("replacement user note")
+            with open(primary_file, "w", encoding="utf-8") as fh:
+                fh.write("unrelated primary highlight")
+
+            def put_tool(name: str, code: str) -> None:
+                p = os.path.join(fake_bin, name)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(f"#!{sys.executable}\n" + code)
+                os.chmod(p, 0o755)
+
+            put_tool(
+                "wl-paste",
+                f"""
+import sys
+args = sys.argv[1:]
+target = {primary_file!r} if "--primary" in args else {clip_file!r}
+with open(target, "rb") as fh:
+    data = fh.read()
+if not data:
+    sys.stderr.write("Nothing is copied\\n")
+    sys.exit(1)
+sys.stdout.buffer.write(data)
+""",
+            )
+            # Notice fake wl-copy omits --paste-once in --help so handle_copy_slot uses backstop mode
+            put_tool(
+                "wl-copy",
+                f"""
+import json, sys
+args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: wl-copy [--sensitive] [--clear]")
+    sys.exit(0)
+target = {primary_file!r} if "--primary" in args else {clip_file!r}
+if "--clear" in args:
+    with open({clear_log!r}, "a", encoding="utf-8") as log:
+        log.write(json.dumps(args) + "\\n")
+    with open(target, "w", encoding="utf-8") as fh:
+        fh.write("")
+else:
+    data = sys.stdin.read()
+    with open(target, "w", encoding="utf-8") as fh:
+        fh.write(data)
+""",
+            )
+
+            old_path = os.environ.get("PATH", "")
+            try:
+                os.environ["PATH"] = fake_bin
+                daemon = clipguard_watch.ClipGuardDaemon()
+                daemon._vault = clipguard_watch.EphemeralVault(runtime_dir=runtime_dir)
+                emitted: list[dict] = []
+                daemon.emit = lambda payload: emitted.append(payload)  # type: ignore[assignment]
+
+                # 1. Delayed scrub for secret_hash when clipboard & primary hold unrelated text
+                daemon.handle_wipe(secret_hash, ["clipboard", "primary"], purge_history=False)
+                ev_replaced = emitted.pop()
+                self.assertTrue(ev_replaced["ok"])
+                self.assertTrue(ev_replaced["allConfirmedClear"])
+                self.assertFalse(ev_replaced["anyCleared"])
+                self.assertEqual(ev_replaced["selections"]["clipboard"]["status"], "preserved")
+                self.assertTrue(ev_replaced["selections"]["clipboard"]["preserved"])
+                self.assertEqual(ev_replaced["selections"]["primary"]["status"], "preserved")
+                self.assertFalse(os.path.exists(clear_log))
+
+                # 2. Empty-hash wipe request must be refused without touching either selection
+                daemon.handle_wipe("", ["clipboard", "primary"], purge_history=False)
+                ev_empty_hash = emitted.pop()
+                self.assertFalse(ev_empty_hash["ok"])
+                self.assertFalse(ev_empty_hash["allConfirmedClear"])
+                self.assertFalse(os.path.exists(clear_log))
+                with open(clip_file, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "replacement user note")
+                with open(primary_file, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "unrelated primary highlight")
+
+                # 3. Pin secret and copy slot twice -> first copy's stale backstop must NOT erase second copy
+                daemon._vault.pin(
+                    {
+                        "hash": secret_hash,
+                        "ruleId": "github_token",
+                        "label": "GitHub Token",
+                        "maskedPreview": "ghp_\u2022\u2022\u2022\u2022abcd",
+                    },
+                    secret,
+                )
+                daemon.handle_copy_slot(secret_hash)
+                copy1_ev = emitted.pop()
+                self.assertEqual(copy1_ev["event"], "slot_copied")
+                self.assertFalse(copy1_ev["pasteOnce"])
+                copy1_id = copy1_ev["copyId"]
+                self.assertTrue(bool(copy1_id))
+
+                daemon.handle_copy_slot(secret_hash)
+                copy2_ev = emitted.pop()
+                copy2_id = copy2_ev["copyId"]
+                self.assertNotEqual(copy1_id, copy2_id)
+
+                # Stale backstop from copy1 arrives -> must preserve copy2's selection
+                daemon.handle_wipe(
+                    secret_hash,
+                    ["clipboard"],
+                    purge_history=False,
+                    copy_id=copy1_id,
+                    reason="backstop",
+                )
+                ev_stale_bs = emitted.pop()
+                self.assertTrue(ev_stale_bs["allConfirmedClear"])
+                self.assertEqual(ev_stale_bs["selections"]["clipboard"]["status"], "preserved")
+                with open(clip_file, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), secret)
+
+                # Active backstop from copy2 arrives while clipboard still holds copy2 -> clears clipboard ONLY
+                daemon.handle_wipe(
+                    secret_hash,
+                    ["clipboard"],
+                    purge_history=False,
+                    copy_id=copy2_id,
+                    reason="backstop",
+                )
+                ev_valid_bs = emitted.pop()
+                self.assertTrue(ev_valid_bs["ok"])
+                self.assertEqual(ev_valid_bs["selections"]["clipboard"]["status"], "cleared")
+                with open(clip_file, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "")
+                # Primary selection remained untouched throughout
+                with open(primary_file, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "unrelated primary highlight")
+            finally:
+                os.environ["PATH"] = old_path
 
 
 if __name__ == "__main__":

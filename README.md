@@ -11,7 +11,7 @@ ClipGuard watches your Wayland clipboard locally without network calls, detects 
   - **Stage 2 (Contextual + Shannon Entropy):** `.env` / assignment / connection-string patterns (`PASSWORD=`, `API_KEY=`, `SECRET=`, `TOKEN=`, `postgres://user:pass@`, etc.) that trigger only when the extracted token is at least 16 characters long with Shannon entropy `> 3.8` bits/char — ignoring placeholders like `your_api_key_here`.
 - **Auto-Scrub & History Purge (`Service.qml`):**
   - Configurable countdown timer (default `30s`; presets `15s` / `30s` / `60s` / `120s`, adjustable `5s`–`300s`).
-  - Clears active Wayland selection (`wl-copy --clear`) and purges matching entries from `cliphist` (if installed) and Omarchy's clipboard history.
+  - Rechecks the targeted Wayland selection before and after `wl-copy --clear` (preserving unrelated or replacement selections), reports history removal (`cliphist` and Omarchy clipboard history) separately, and keeps the warning active as a retryable failure if clearing is not confirmed.
 - **Hyprland Danger-Zone Focus Alerts:**
   - Listens to Hyprland's `socket2.sock` `activewindow` events and emits a transient desktop notice (`omarchy-notification-send` / `notify-send`) when a secret is still armed and you focus a configured danger-zone window class (default: `chromium`, `firefox`, `helium`, `slack`, `discord`, `brave`, `chrome`, `zen`).
 - **Ephemeral Scratch Vault (Max 3 Slots):**

@@ -18,6 +18,7 @@ Item {
   property string watcherState: "starting"
   property string watcherMessage: "Starting ClipGuard watcher\u2026"
   property bool armed: false
+  property string activeSelection: "clipboard"
   property string activeRuleId: ""
   property string activeLabel: ""
   property string activeMaskedPreview: ""
@@ -25,6 +26,8 @@ Item {
   property double activeDetectedAt: 0
   property int remainingSeconds: 0
   property int activeTotalSeconds: Model.DEFAULT_TIMEOUT_SECONDS
+  property bool wipePending: false
+  property string wipeError: ""
 
   // Persisted non-secret settings (stored in ~/.local/state/omarchy/clipguard.json)
   property int timeoutSeconds: Model.DEFAULT_TIMEOUT_SECONDS
@@ -42,6 +45,12 @@ Item {
   property bool _pendingSave: false
   property bool _shuttingDown: false
   property int _restartAttempts: 0
+  property string _activeCopyId: ""
+  property string _backstopCopyId: ""
+  property string _backstopHash: ""
+  property string _backstopSelection: "clipboard"
+  property var _backstopMeta: null
+  property var _pendingCopyMeta: null
 
   function sanitizeBannerText(text) {
     return String(text === undefined || text === null ? "" : text)
@@ -55,15 +64,27 @@ Item {
     if (root.statusBanner !== "") bannerTimer.restart()
   }
 
+  function clearBackstop() {
+    sensitiveBackstopTimer.stop()
+    root._backstopCopyId = ""
+    root._backstopHash = ""
+    root._backstopSelection = "clipboard"
+    root._backstopMeta = null
+  }
+
   function disarmLocal() {
     countdownTimer.stop()
     root.armed = false
+    root.activeSelection = "clipboard"
     root.activeRuleId = ""
     root.activeLabel = ""
     root.activeMaskedPreview = ""
     root.activeHash = ""
     root.activeDetectedAt = 0
     root.remainingSeconds = 0
+    root.wipePending = false
+    root.wipeError = ""
+    root._activeCopyId = ""
   }
 
   function sendDaemonCommand(obj) {
@@ -113,14 +134,38 @@ Item {
   }
 
   function wipeNow() {
-    var targetHash = root.activeHash
-    root.disarmLocal()
-    sensitiveBackstopTimer.stop()
-    root.sendDaemonCommand({
+    if (root.wipePending) return
+    var targetHash = root.armed ? root.activeHash : root._backstopHash
+    if (!targetHash) return
+
+    var targetSelection = root.armed
+      ? (root.activeSelection || "clipboard")
+      : (root._backstopSelection || "clipboard")
+    var copyId = root.armed ? root._activeCopyId : root._backstopCopyId
+    var purgeHist = copyId === ""
+
+    countdownTimer.stop()
+    root.remainingSeconds = 0
+    if (copyId && copyId === root._backstopCopyId) {
+      sensitiveBackstopTimer.stop()
+    }
+    root.wipePending = true
+    root.wipeError = ""
+
+    var sent = root.sendDaemonCommand({
       cmd: "wipe",
       hash: targetHash,
-      clearActive: true
+      copyId: copyId,
+      selections: [targetSelection],
+      purgeHistory: purgeHist,
+      reason: "active"
     })
+    if (!sent) {
+      root.wipePending = false
+      root.wipeError = "Clipboard helper is offline"
+      root.showBanner("Clipboard scrub failed (helper offline) \u2014 retry Wipe Now")
+      root.startDaemonIfNeeded()
+    }
   }
 
   function addThirtySeconds() {
@@ -128,6 +173,9 @@ Item {
     var next = Math.min(Model.MAX_TIMEOUT_SECONDS * 2, root.remainingSeconds + 30)
     root.remainingSeconds = next
     root.activeTotalSeconds = Math.max(root.activeTotalSeconds, next)
+    root.wipePending = false
+    root.wipeError = ""
+    countdownTimer.restart()
     root.showBanner("Extended countdown (+30s)")
   }
 
@@ -171,9 +219,25 @@ Item {
     root.sendDaemonCommand({ cmd: "pin", hash: root.activeHash })
   }
 
+  function findScratchMeta(hash) {
+    for (var i = 0; i < root.scratchSlots.length; i++) {
+      var s = root.scratchSlots[i]
+      if (s && s.hash === hash) {
+        return {
+          hash: String(s.hash),
+          ruleId: String(s.ruleId || "contextual_secret"),
+          label: Model.ruleLabel(s.ruleId, s.label),
+          maskedPreview: Model.sanitizeMaskedPreview(s.maskedPreview)
+        }
+      }
+    }
+    return null
+  }
+
   function copyScratchOnce(hash) {
     var target = String(hash || "")
     if (!target) return
+    root._pendingCopyMeta = root.findScratchMeta(target)
     root.sendDaemonCommand({ cmd: "copy_slot", hash: target })
   }
 
@@ -264,27 +328,47 @@ Item {
     }
 
     if (kind === "secret_detected") {
-      sensitiveBackstopTimer.stop()
+      var detectedSel = String(ev.selection || "clipboard")
+      if (detectedSel === root._backstopSelection) {
+        root.clearBackstop()
+      }
       var ruleId = String(ev.ruleId || "contextual_secret")
       var hash = String(ev.hash || "")
       if (!hash) return
 
       if (root.ignoredRules.indexOf(ruleId) !== -1 || root.sessionIgnoredHashes[hash] === true) {
-        if (root.armed && root.activeHash && root.activeHash !== hash) {
-          root.sendDaemonCommand({ cmd: "wipe", hash: root.activeHash, clearActive: false })
+        if (root.armed && root.activeHash && root.activeHash !== hash
+            && detectedSel === (root.activeSelection || "clipboard")) {
+          root.sendDaemonCommand({
+            cmd: "wipe",
+            hash: root.activeHash,
+            selections: [],
+            purgeHistory: true,
+            reason: "history_only"
+          })
           root.disarmLocal()
         }
         return
       }
 
       if (root.armed && root.activeHash && root.activeHash !== hash) {
-        root.sendDaemonCommand({ cmd: "wipe", hash: root.activeHash, clearActive: false })
+        root.sendDaemonCommand({
+          cmd: "wipe",
+          hash: root.activeHash,
+          selections: [],
+          purgeHistory: true,
+          reason: "history_only"
+        })
       }
 
+      root.activeSelection = detectedSel
       root.activeRuleId = ruleId
       root.activeLabel = Model.ruleLabel(ruleId, ev.label)
       root.activeMaskedPreview = Model.sanitizeMaskedPreview(ev.maskedPreview)
       root.activeHash = hash
+      root._activeCopyId = ""
+      root.wipePending = false
+      root.wipeError = ""
       root.activeDetectedAt = Number(ev.detectedAt) || Math.floor(Date.now() / 1000)
       root.activeTotalSeconds = root.timeoutSeconds
       root.remainingSeconds = root.timeoutSeconds
@@ -293,21 +377,98 @@ Item {
       return
     }
 
-    if (kind === "clipboard_clean" || kind === "clipboard_cleared" || kind === "clipboard_sensitive") {
-      sensitiveBackstopTimer.stop()
-      if (root.armed && root.activeHash) {
-        root.sendDaemonCommand({ cmd: "wipe", hash: root.activeHash, clearActive: false })
+    if (kind === "clipboard_clean" || kind === "clipboard_cleared") {
+      var changedSel = String(ev.selection || "clipboard")
+      if (changedSel === root._backstopSelection) {
+        root.clearBackstop()
+      }
+      if (!root.wipePending && root.armed && root.activeHash
+          && changedSel === (root.activeSelection || "clipboard")) {
+        root.sendDaemonCommand({
+          cmd: "wipe",
+          hash: root.activeHash,
+          selections: [],
+          purgeHistory: true,
+          reason: "history_only"
+        })
         root.disarmLocal()
       }
       return
     }
 
-    if (kind === "wiped") {
-      var purgedCount = parseInt(ev.purgedCount, 10) || 0
-      if (purgedCount > 0) {
-        root.showBanner("Scrubbed clipboard & " + purgedCount + " history " + (purgedCount === 1 ? "entry" : "entries"))
-      } else if (ev.clearActive !== false) {
-        root.showBanner("Scrubbed active clipboard")
+    if (kind === "clipboard_sensitive") {
+      var sensSel = String(ev.selection || "clipboard")
+      if (!root.wipePending && root.armed && root.activeHash && !root._activeCopyId
+          && sensSel === (root.activeSelection || "clipboard")) {
+        root.sendDaemonCommand({
+          cmd: "wipe",
+          hash: root.activeHash,
+          selections: [],
+          purgeHistory: true,
+          reason: "history_only"
+        })
+        root.disarmLocal()
+      }
+      return
+    }
+
+    if (kind === "wipe_result") {
+      var wipeReason = String(ev.reason || "active")
+      var expectedSel = ""
+      if (wipeReason === "backstop") {
+        expectedSel = root._backstopSelection || "clipboard"
+      } else if (wipeReason !== "history_only") {
+        expectedSel = root.activeSelection || "clipboard"
+      }
+
+      var outcome = Model.evaluateWipeResult(ev, expectedSel)
+
+      if (wipeReason === "history_only") {
+        if (outcome.banner) root.showBanner(outcome.banner)
+        return
+      }
+
+      if (wipeReason === "backstop") {
+        var evCopyId = String(ev.copyId || "")
+        var isCurrentBackstop = !evCopyId || !root._backstopCopyId || evCopyId === root._backstopCopyId
+        if (outcome.confirmedClear) {
+          if (isCurrentBackstop) root.clearBackstop()
+          if (outcome.banner) root.showBanner(outcome.banner)
+        } else if (isCurrentBackstop) {
+          var meta = root._backstopMeta || root.findScratchMeta(String(ev.hash || root._backstopHash))
+          root.activeSelection = expectedSel
+          root.activeHash = String(ev.hash || root._backstopHash)
+          root._activeCopyId = evCopyId || root._backstopCopyId
+          root.activeRuleId = meta ? String(meta.ruleId || "contextual_secret") : "contextual_secret"
+          root.activeLabel = meta ? Model.ruleLabel(meta.ruleId, meta.label) : "Sensitive Secret"
+          root.activeMaskedPreview = meta
+            ? Model.sanitizeMaskedPreview(meta.maskedPreview)
+            : "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022"
+          root.remainingSeconds = 0
+          root.wipePending = false
+          root.wipeError = root.sanitizeBannerText(outcome.errorMessage || "clear failed")
+          root.armed = true
+          root.clearBackstop()
+          root.showBanner(outcome.banner || "Clipboard scrub failed")
+        }
+        return
+      }
+
+      var matchesArmed = root.armed && (!ev.hash || String(ev.hash) === root.activeHash)
+      if (matchesArmed) {
+        if (outcome.confirmedClear) {
+          if (root._activeCopyId && root._activeCopyId === root._backstopCopyId) {
+            root.clearBackstop()
+          }
+          root.disarmLocal()
+        } else {
+          root.wipePending = false
+          root.remainingSeconds = 0
+          root.wipeError = root.sanitizeBannerText(outcome.errorMessage || "clear failed")
+        }
+      }
+      if (outcome.banner) {
+        root.showBanner(outcome.banner)
       }
       return
     }
@@ -343,9 +504,22 @@ Item {
     }
 
     if (kind === "slot_copied") {
+      var slotHash = String(ev.hash || "")
+      var slotCopyId = String(ev.copyId || "")
+      var slotSel = String(ev.selection || "clipboard")
+      var slotMeta = (root._pendingCopyMeta && root._pendingCopyMeta.hash === slotHash)
+        ? root._pendingCopyMeta
+        : root.findScratchMeta(slotHash)
+      root._pendingCopyMeta = null
+
       if (ev.pasteOnce === true) {
+        root.clearBackstop()
         root.showBanner("Copied once (sensitive \u00B7 auto-clears on paste)")
       } else {
+        root._backstopHash = slotHash
+        root._backstopCopyId = slotCopyId
+        root._backstopSelection = slotSel
+        root._backstopMeta = slotMeta
         root.showBanner("Copied sensitive (auto-clears in " + root.timeoutSeconds + "s)")
         sensitiveBackstopTimer.interval = root.timeoutSeconds * 1000
         sensitiveBackstopTimer.restart()
@@ -404,7 +578,15 @@ Item {
     repeat: false
     running: false
     onTriggered: {
-      root.sendDaemonCommand({ cmd: "wipe", hash: "", clearActive: true })
+      if (!root._backstopHash || !root._backstopCopyId) return
+      root.sendDaemonCommand({
+        cmd: "wipe",
+        hash: root._backstopHash,
+        copyId: root._backstopCopyId,
+        selections: [root._backstopSelection || "clipboard"],
+        purgeHistory: false,
+        reason: "backstop"
+      })
     }
   }
 
@@ -440,6 +622,10 @@ Item {
     }
     onExited: function(exitCode) {
       if (root._shuttingDown) return
+      if (root.wipePending) {
+        root.wipePending = false
+        root.wipeError = "Clipboard helper exited before confirming scrub"
+      }
       root._restartAttempts += 1
       if (root._restartAttempts <= 5) {
         root.watcherState = "error"
